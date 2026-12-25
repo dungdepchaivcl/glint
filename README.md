@@ -6,7 +6,8 @@ One 70 KB exe for 64-bit Windows 10 (1809 or later) and 11. No installer, no run
 
 ## First start
 
-[Build](#build-and-test) `glint.exe`, put it in a folder where it can stay, and run it. It asks one question, once:
+[Download `glint.exe`](https://github.com/dungdepchaivcl/glint/releases/latest/download/glint.exe) or
+[build it](#build-and-test), put it in a folder where it can stay, and run it. It asks one question, once:
 
 > **Let PrtSc open Glint?** &nbsp; ☑ Start Glint when I sign in to Windows
 
