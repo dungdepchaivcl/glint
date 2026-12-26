@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::{
-    core::PCWSTR,
+    core::{GUID, PCWSTR},
     w,
     Win32::{
         Foundation::*,
@@ -34,6 +34,7 @@ type R<T> = Result<T, String>;
 const MAIN: PCWSTR = w!("GlintMain");
 const OVERLAY: PCWSTR = w!("GlintOverlay");
 const BUBBLE: PCWSTR = w!("GlintToast");
+const RECORDER: PCWSTR = w!("GlintRecord");
 const WM_ACTION: u32 = WM_APP + 2;
 const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
@@ -437,6 +438,114 @@ fn cleanup() {
 
 // ---- driving Glint ------------------------------------------------------------------------------
 
+// ---- video ------------------------------------------------------------------------------------
+
+struct Video {
+    w: i32,
+    h: i32,
+    secs: f64,
+    pictures: usize,
+    /// Brightness of every pixel in the first and the last picture. Only for sizes divisible by 16.
+    first: Vec<u8>,
+    last: Vec<u8>,
+}
+
+/// Decodes a file with the decoder that comes with Windows.
+unsafe fn decode(path: &std::path::Path) -> R<Video> {
+    type Obj = *mut *const [usize; 48];
+    const fn id(v: u128) -> GUID {
+        GUID::from_u128(v)
+    }
+    const SUBTYPE: GUID = id(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
+    const MAJOR: GUID = id(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
+    const FRAME_SIZE: GUID = id(0x1652c33d_d6b2_4012_b834_72030849a37d);
+    const VIDEO: GUID = id(0x73646976_0000_0010_8000_00aa00389b71);
+    const NV12: GUID = id(0x3231564e_0000_0010_8000_00aa00389b71);
+    #[link(name = "mfplat")]
+    extern "system" {
+        fn MFStartup(version: u32, flags: u32) -> i32;
+        fn MFCreateMediaType(out: *mut Obj) -> i32;
+    }
+    #[link(name = "mfreadwrite")]
+    extern "system" {
+        fn MFCreateSourceReaderFromURL(url: PCWSTR, opts: Obj, out: *mut Obj) -> i32;
+    }
+    macro_rules! com {
+        ($o:expr, $i:expr, ($($t:ty),*) $(, $a:expr)*) => {{
+            let f: unsafe extern "system" fn(Obj $(, $t)*) -> i32 = std::mem::transmute((**$o)[$i]);
+            f($o $(, $a)*)
+        }};
+    }
+    let ok = |r: i32, what: &str| if r < 0 { Err(format!("video: {what} failed with {r:#x}")) } else { Ok(()) };
+    let url: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let (mut reader, mut kind, mut native) = (null_mut(), null_mut(), null_mut());
+    ok(MFStartup(0x20070, 1), "MFStartup")?;
+    ok(MFCreateSourceReaderFromURL(url.as_ptr(), null_mut(), &mut reader), "opening")?;
+    ok(com!(reader, 5, (u32, u32, *mut Obj), 0, 0, &mut native), "GetNativeMediaType")?;
+    let mut size = 0u64;
+    ok(com!(native, 8, (*const GUID, *mut u64), &FRAME_SIZE, &mut size), "frame size")?;
+    let (w, h) = ((size >> 32) as usize, size as u32 as usize);
+    ok(MFCreateMediaType(&mut kind), "MFCreateMediaType")?;
+    com!(kind, 24, (*const GUID, *const GUID), &MAJOR, &VIDEO);
+    com!(kind, 24, (*const GUID, *const GUID), &SUBTYPE, &NV12);
+    ok(com!(reader, 7, (u32, *mut u32, Obj), 0, null_mut(), kind), "choosing NV12")?;
+    let mut v = Video { w: w as i32, h: h as i32, secs: 0.0, pictures: 0, first: vec![], last: vec![] };
+    loop {
+        let (mut flags, mut at, mut sample): (u32, i64, Obj) = (0, 0, null_mut());
+        let r = com!(reader, 9, (u32, u32, *mut u32, *mut u32, *mut i64, *mut Obj), 0, 0, null_mut(), &mut flags, &mut at, &mut sample);
+        ok(r, "ReadSample")?;
+        if !sample.is_null() {
+            let (mut buf, mut p, mut len): (Obj, *mut u8, u32) = (null_mut(), null_mut(), 0);
+            ok(com!(sample, 41, (*mut Obj), &mut buf), "ConvertToContiguousBuffer")?;
+            ok(com!(buf, 3, (*mut *mut u8, *mut u32, *mut u32), &mut p, null_mut(), &mut len), "Lock")?;
+            v.last = std::slice::from_raw_parts(p, (w * h).min(len as usize)).to_vec();
+            com!(buf, 4, ());
+            com!(buf, 2, ());
+            com!(sample, 2, ());
+            if v.pictures == 0 {
+                v.first = v.last.clone();
+            }
+            v.pictures += 1;
+            v.secs = at as f64 / 1e7;
+        }
+        if flags & 2 != 0 {
+            com!(reader, 2, ());
+            return Ok(v);
+        }
+    }
+}
+
+/// Mean brightness error of a decoded picture that should show `a`, 0 to 255.
+fn error(luma: &[u8], a: Area) -> f64 {
+    let sum: f64 = (0..a.w * a.h)
+        .map(|i| {
+            let c = truth(a.x + i % a.w, a.y + i / a.w);
+            let [r, g, b] = [c >> 16, c >> 8, c].map(|v| (v & 255) as f64 / 255.0);
+            (luma[i as usize] as f64 - 16.0 - 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)).abs()
+        })
+        .sum();
+    sum / (a.w * a.h) as f64
+}
+
+fn recorder() -> Option<HWND> {
+    let h = unsafe { FindWindowW(RECORDER, null()) };
+    (!h.is_null()).then_some(h)
+}
+
+/// The single file on the clipboard.
+fn clip_file() -> R<PathBuf> {
+    unsafe {
+        if !wait(500, || OpenClipboard(null_mut()) != 0) {
+            return Err("the clipboard stays locked".into());
+        }
+        let (d, mut b) = (GetClipboardData(CF_HDROP), [0u16; 1024]);
+        let files = if d.is_null() { 0 } else { DragQueryFileW(d as _, u32::MAX, null_mut(), 0) };
+        let n = if files == 1 { DragQueryFileW(d as _, 0, b.as_mut_ptr(), 1024) } else { 0 };
+        CloseClipboard();
+        if n == 0 { Err(format!("{files} files on the clipboard")) } else { Ok(String::from_utf16_lossy(&b[..n as usize]).into()) }
+    }
+}
+
 struct Ctx {
     exe: PathBuf,
     child: Child,
@@ -481,6 +590,44 @@ unsafe fn class_at(x: i32, y: i32) -> String {
 }
 
 impl Ctx {
+    /// Records for a while once `begin` has chosen a region, ends it with `end` and decodes the file.
+    fn film(&mut self, time: u64, begin: impl Fn(&Ctx) -> R<()>, end: impl Fn(&Ctx, HWND) -> R<()>) -> R<(Video, u128)> {
+        begin(self)?;
+        self.closed()?;
+        if !wait(3000, || recorder().is_some()) {
+            return Err("no recorder after 3 s".into());
+        }
+        let h = recorder().unwrap();
+        let mut pid = 0;
+        let process = unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+            OpenProcess(PROCESS_SYNCHRONIZE, 0, pid)
+        };
+        if pid == self.pid {
+            return Err("the recording runs inside Glint's own process".into());
+        }
+        sleep(ms(time));
+        let (seq, t) = (clip_seq(), Instant::now());
+        end(self, h)?;
+        if !wait(3000, || recorder().is_none() && clip_seq() != seq) {
+            return Err("no result 3 s after stopping".into());
+        }
+        let took = t.elapsed().as_millis();
+        let path = clip_file()?;
+        let v = unsafe { decode(&path) };
+        // The clipboard named it, and only Glint writes such names.
+        if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("Recording 20")) {
+            let _ = std::fs::remove_file(&path);
+        }
+        // The bubble stays for 3 s, then nothing is left.
+        let gone = unsafe { WaitForSingleObject(process, 6000) } == WAIT_OBJECT_0;
+        unsafe { CloseHandle(process) };
+        if !gone {
+            return Err("the recorder keeps running".into());
+        }
+        Ok((v?, took))
+    }
+
     fn launch(&mut self) -> R<()> {
         self.child = start(&self.exe, &["/background"])?;
         self.attach()
@@ -1105,6 +1252,51 @@ fn run(c: &mut Ctx) {
         }
         clip_image(CF_DIB)?.must_be(Area::span(o, to))?;
         Ok(format!("exited after {took} ms"))
+    });
+    c.check("11 record a region, stop with the shortcut, file on the clipboard", |c| {
+        let a = Area { x: o.0, y: o.1, w: 640, h: 480 };
+        let begin = |c: &Ctx| {
+            c.action(4)?;
+            c.drag(o, (a.x + a.w - 1, a.y + a.h - 1))
+        };
+        let (v, took) = c.film(2000, begin, |c, _| c.action(4))?;
+        if (v.w, v.h) != (a.w, a.h) {
+            return Err(format!("the video is {}x{}", v.w, v.h));
+        }
+        // One pixel off would be an error of about 11.
+        let (first, last) = (error(&v.first, a), error(&v.last, a));
+        let note = format!(
+            "{:.2} s, {} pictures, brightness off by {first:.1} at the start and {last:.1} at the end, ready {took} ms after stopping",
+            v.secs, v.pictures
+        );
+        if first > 5.0 || last > 5.0 || !(1.0..2.2).contains(&v.secs) || took > 500 {
+            return Err(note);
+        }
+        Ok(note)
+    });
+    c.check("11 R in the overlay records, odd size, stop with the button", |c| {
+        let seq = clip_seq();
+        let begin = |c: &Ctx| {
+            c.action(0)?;
+            c.key(b'R' as u16)?;
+            c.drag(o, (o.0 + 100, o.1 + 76))
+        };
+        let (v, _) = c.film(800, begin, |c, h| {
+            if clip_seq() != seq {
+                return Err("something was copied when the recording began".into());
+            }
+            c.send(h, WM_LBUTTONUP, 0, 0)
+        })?;
+        if (v.w, v.h) != (100, 76) {
+            return Err(format!("the video is {}x{}", v.w, v.h));
+        }
+        Ok(format!("{:.2} s, {} pictures", v.secs, v.pictures))
+    });
+    c.check("11 Esc records nothing", |c| {
+        c.action(4)?;
+        c.key(VK_ESCAPE)?;
+        c.closed()?;
+        if wait(300, || recorder().is_some()) { Err("a recorder started".into()) } else { Ok(String::new()) }
     });
     c.check("10 WM_CLOSE ends Glint with code 0, clipboard survives", |c| {
         let (_, a) = c.copy(o, to)?;

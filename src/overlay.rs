@@ -22,7 +22,8 @@ const ACCENT: u32 = 0xFF4C8DFF;
 const PANEL: u32 = 0xF5202226;
 const INK: u32 = 0xFFF2F2F2;
 const FAINT: u32 = 0xFF6E7076;
-const COLORS: [u32; 6] = [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFF1C1C1E, 0xFFFFFFFF];
+const RED: u32 = 0xFFFF3B30;
+const COLORS: [u32; 6] = [RED, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFF1C1C1E, 0xFFFFFFFF];
 const WIDTHS: [f32; 3] = [2.5, 5.0, 10.0];
 
 // Toolbar ids. The high nibble is the group; tools use their enum value.
@@ -89,6 +90,9 @@ struct Overlay {
     windows: Vec<RECT>,
     /// Region gets a toolbar instead of being copied on release.
     annotate: bool,
+    /// The region is for a video. `video` is set once it is chosen, in screen coordinates.
+    record: bool,
+    video: Option<RECT>,
     editing: bool,
     done: bool,
     hinted: bool,
@@ -124,7 +128,7 @@ pub unsafe fn is_open() -> bool {
     !OPEN.is_null()
 }
 
-pub unsafe fn open(annotate: bool) {
+pub unsafe fn open(annotate: bool, record: bool) {
     let v = crate::screen_rect();
     let (Some(shot), Some(back)) = (Dib::grab(&v), Dib::new(wd(&v), ht(&v))) else {
         return output::toast(&wide("Windows did not allow a capture here."), 2500);
@@ -156,6 +160,8 @@ pub unsafe fn open(annotate: bool) {
         origin: POINT { x: v.left, y: v.top },
         windows: Vec::new(),
         annotate,
+        record,
+        video: None,
         editing: false,
         done: false,
         hinted: true,
@@ -204,9 +210,12 @@ unsafe fn close() {
     // Give focus back first, so an immediate Ctrl+V lands where the user was working.
     SetForegroundWindow((*o).prev);
     DestroyWindow((*o).hwnd);
-    let gdip = (*o).gdip.take();
+    let (gdip, video) = ((*o).gdip.take(), (*o).video);
     drop(Box::from_raw(o));
     drop(gdip);
+    if let Some(r) = video {
+        crate::record::start(&r);
+    }
     crate::trim();
 }
 
@@ -269,7 +278,7 @@ fn resize(r: &RECT, edges: u8, dx: i32, dy: i32, lim: &RECT) -> RECT {
 }
 
 /// Offset that keeps `r` inside `lim`.
-fn clamp_move(r: &RECT, dx: i32, dy: i32, lim: &RECT) -> RECT {
+pub fn clamp_move(r: &RECT, dx: i32, dy: i32, lim: &RECT) -> RECT {
     let dx = dx.max(lim.left - r.left).min(lim.right - r.right);
     let dy = dy.max(lim.top - r.top).min(lim.bottom - r.bottom);
     shift(r, dx, dy)
@@ -384,7 +393,7 @@ impl Overlay {
     }
 
     fn hint(&self) -> RECT {
-        let (w, h) = (self.px(560), self.px(36));
+        let (w, h) = (self.px(650), self.px(36));
         let x = (self.mon.left + self.mon.right - w) / 2;
         rect(x, self.mon.top + self.px(28), x + w, self.mon.top + self.px(28) + h)
     }
@@ -435,7 +444,7 @@ impl Overlay {
     unsafe fn paint_chrome(&self, clip: &RECT) {
         let (d, lit) = (&self.back, self.lit());
         if !is_empty(&lit) {
-            d.frame(&lit, self.px(1).max(1), clip, ACCENT);
+            d.frame(&lit, self.px(1).max(1), clip, if self.record { RED } else { ACCENT });
         }
         if self.loupe_visible() {
             self.paint_loupe(clip);
@@ -468,10 +477,12 @@ impl Overlay {
         }
         if !self.editing && self.hinted && !contains(&self.hint(), self.mouse) {
             let r = self.hint();
-            let s = if self.annotate {
+            let s = if self.record {
+                "Drag to record  \u{b7}  Click a window  \u{b7}  Ctrl+A whole screen  \u{b7}  Esc"
+            } else if self.annotate {
                 "Drag to annotate  \u{b7}  Click a window  \u{b7}  Ctrl+A whole screen  \u{b7}  Esc"
             } else {
-                "Drag to copy  \u{b7}  Shift+drag to annotate  \u{b7}  Click a window  \u{b7}  Ctrl+A whole screen  \u{b7}  Esc"
+                "Drag to copy  \u{b7}  Shift+drag to annotate  \u{b7}  R to record  \u{b7}  Click a window  \u{b7}  Ctrl+A whole screen  \u{b7}  Esc"
             };
             g.panel(&r, self.scale() * 9.0, PANEL);
             g.text(&wide(s), &rf(&r), font, Face::Ui, true, INK);
@@ -611,6 +622,11 @@ impl Overlay {
 
     unsafe fn copy(&mut self) {
         self.accept();
+        if self.record {
+            self.video = Some(shift(&self.sel, self.origin.x, self.origin.y));
+            self.done = true;
+            return;
+        }
         match self.flatten() {
             Some(d) if output::copy(&d) => self.done = true,
             _ => {
@@ -976,7 +992,7 @@ impl Overlay {
                     self.sel = if is_empty(&self.hover) { self.mon } else { self.hover };
                 }
                 self.editing = true;
-                if self.annotate || GetKeyState(VK_SHIFT as i32) < 0 {
+                if self.annotate || !self.record && GetKeyState(VK_SHIFT as i32) < 0 {
                     self.start_editing();
                 } else {
                     self.copy();
@@ -1040,7 +1056,7 @@ impl Overlay {
         if ctrl {
             match vk as u8 {
                 b'C' => self.copy(),
-                b'S' => self.save(),
+                b'S' if !self.record => self.save(),
                 b'Z' if self.editing => self.step(!shift_key),
                 b'Y' if self.editing => self.step(false),
                 b'V' if self.editing => self.paste(),
@@ -1103,6 +1119,11 @@ impl Overlay {
                     };
                     self.start_editing();
                 }
+            }
+            VK_R if !self.editing => {
+                self.record = !self.record;
+                self.annotate = false;
+                self.dirty_all();
             }
             VK_OEM_4 => self.restyle(LAST_COLOR, LAST_SIZE.saturating_sub(1)),
             VK_OEM_6 => self.restyle(LAST_COLOR, (LAST_SIZE + 1).min(2)),

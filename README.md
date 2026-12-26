@@ -1,8 +1,8 @@
 # Glint
 
-Press PrtSc, drag, release, Ctrl+V. The picture is on the clipboard the moment you let go.
+Press PrtSc, drag, release, Ctrl+V. The picture is on the clipboard the moment you let go. Videos work the same way.
 
-One 70 KB exe for 64-bit Windows 10 (1809 or later) and 11. No installer, no runtime, no administrator rights.
+One 84 KB exe for 64-bit Windows 10 (1809 or later) and 11. No installer, no runtime, no administrator rights.
 
 ## First start
 
@@ -25,12 +25,14 @@ right-click it for autostart, shortcuts, settings and exit.
 | Shift+PrtSc | Annotate a region first |
 | Ctrl+PrtSc | Copy the screen the pointer is on |
 | Ctrl+Shift+PrtSc | Copy the active window |
+| Ctrl+Alt+PrtSc | Record a region; press again to stop |
 
 | While selecting | |
 |---|---|
 | Drag, release | Copy and close |
 | Shift while releasing | Open the annotation toolbar instead |
 | Click | Copy the highlighted window |
+| R | Record the region instead of copying it |
 | Ctrl+A | Whole screen |
 | Arrow keys | Move the pointer by one pixel |
 | Esc or right-click | Cancel |
@@ -45,6 +47,16 @@ right-click it for autostart, shortcuts, settings and exit.
 | Ctrl+V | Paste text or a picture into the screenshot |
 
 Use *black out* for secrets. Mosaic only makes text hard to read.
+
+## Recording
+
+Ctrl+Alt+PrtSc, or PrtSc and then R. Drag, and recording starts when you let go. A red border shows the region.
+Stop with the button below it, the same shortcut or Glint's icon. The MP4 is saved in your Videos folder and is on the
+clipboard, so Ctrl+V puts it into a chat, a mail or a folder.
+
+30 pictures per second, H.264, with the mouse pointer and **without sound**. The border and the button are not part of
+the video (Windows 10 before version 2004 cannot hide them; there the button shows if it lies inside the region).
+Glint also completes the file when you sign out, the PC goes to sleep or less than 100 MB of disk space is left.
 
 ## Measured
 
@@ -62,7 +74,15 @@ outside on the shipped exe with `bench/`. Medians, with p95 in brackets.
 | Private memory: idle after start / after 10 captures | 1.7 MB / 2.9 MB |
 | Physical memory held while idle (private working set) | 0.4 MB / 0.6 MB |
 | Private memory peak during a full-screen capture | 36 MB, returned afterwards |
-| Executable | 71,168 bytes |
+| Executable | 86,016 bytes |
+
+| Recording | 800×500 | Whole screen |
+|---|---:|---:|
+| Release the mouse → first picture | about 0.4 s | about 0.4 s |
+| CPU time, of one core | 16 % | 21 % |
+| Private memory, returned when the recording ends | 80 MB | 141 MB |
+| Stop → file ready and on the clipboard | 16–43 ms | |
+| File size of a simple animation; films and games need more | 2 MB per minute | 2 MB per minute |
 
 The time to open is mostly Windows handing over the screen contents. The GPU route (DXGI) took 74–77 ms when
 started on demand, and is only faster if about 50 MB stay in use all the time, so Glint does not use it.
@@ -78,6 +98,11 @@ started on demand, and is only faster if about 50 MB stay in use all the time, s
   keys twice: only a real one refuses the second attempt. Refused keys are retried for up to 5 seconds.
 - **Autostart:** a sign-in task instead of the `Run` key. In this PC's event log, Explorer reached the user's
   `Run` entries 46 to 110 seconds after sign-in (last four sign-ins).
+- **Recording:** a second `glint.exe` that lives only as long as the recording, so the memory that video drivers hold on
+  to is given back, and a driver crash cannot take the shortcuts down. Pictures come from DXGI (2 ms for the whole
+  screen; GDI needs 20 to 30 ms and is the fallback) and go to the graphics card's H.264 encoder, or to Windows'
+  own. Glint converts the colours itself, which cut the CPU time to a quarter. While nothing moves, it stores two
+  pictures per second.
 - **Clipboard:** a complete 24-bit bitmap, owned by Windows, so it outlives Glint.
 - **Security:** DLLs load only from System32. Glint never uses the network.
 
@@ -85,6 +110,7 @@ started on demand, and is only faster if about 50 MB stay in use all the time, s
 
 - Tested on one PC: Windows 11 build 26200, one monitor. Windows 10 and several monitors are supported in code
   but untested, as are a real sign-in, sleep and resume.
+- Recordings have no sound. Regions larger than 4096×2304 depend on the graphics card.
 - Emoji typed as text show up as an empty box.
 - The text tool edits at the end of the text only.
 - HDR screens are captured as Windows converts them to SDR.
@@ -95,7 +121,7 @@ started on demand, and is only faster if about 50 MB stay in use all the time, s
 ```powershell
 cargo build --release          # target\release\glint.exe
 cargo test                     # drawing and geometry, no windows
-cargo run --release --manifest-path e2e\Cargo.toml     # drives the real exe; covers the screen for about 25 s
+cargo run --release --manifest-path e2e\Cargo.toml     # drives the real exe; covers the screen for about 35 s
 cargo run --release --manifest-path bench\Cargo.toml   # the numbers above; add a phase name such as "typical"
 ```
 

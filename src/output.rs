@@ -3,6 +3,7 @@ use crate::{cursor_monitor, gfx::*, zeroed, MAIN};
 use alloc::vec::Vec;
 use core::ptr::{copy_nonoverlapping, null, null_mut};
 use windows_sys::{
+    core::PCWSTR,
     w,
     Win32::{
         Foundation::*,
@@ -12,13 +13,14 @@ use windows_sys::{
             DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*,
             SystemInformation::GetLocalTime, Threading::Sleep,
         },
-        UI::{Controls::Dialogs::*, WindowsAndMessaging::*},
+        UI::{Controls::Dialogs::*, Shell::DROPFILES, WindowsAndMessaging::*},
     },
 };
 
 const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 
 /// Another program may hold the clipboard for a moment, so retry briefly.
 unsafe fn open_clipboard() -> bool {
@@ -58,9 +60,28 @@ pub unsafe fn copy(d: &Dib) -> bool {
         }
     }
     GlobalUnlock(mem);
+    put(CF_DIB, mem)
+}
+
+/// Puts a file on the clipboard, as if it had been copied in Explorer. `path` ends with a 0.
+pub unsafe fn copy_file(path: &[u16]) -> bool {
+    // Zeroed, so the list of names is terminated.
+    let mem = GlobalAlloc(GHND, size_of::<DROPFILES>() + path.len() * 2 + 2);
+    if mem.is_null() {
+        return false;
+    }
+    let p = GlobalLock(mem) as *mut DROPFILES;
+    (*p).pFiles = size_of::<DROPFILES>() as u32;
+    (*p).fWide = 1;
+    copy_nonoverlapping(path.as_ptr() as *const u8, p.add(1) as *mut u8, path.len() * 2);
+    GlobalUnlock(mem);
+    put(CF_HDROP, mem)
+}
+
+unsafe fn put(format: u32, mem: HGLOBAL) -> bool {
     if open_clipboard() {
         EmptyClipboard();
-        let ok = !SetClipboardData(CF_DIB, mem).is_null();
+        let ok = !SetClipboardData(format, mem).is_null();
         CloseClipboard();
         if ok {
             return true;
@@ -111,20 +132,27 @@ pub enum Saved {
     Failed,
 }
 
-pub unsafe fn save(owner: HWND, d: &Dib) -> Saved {
-    let mut path = [0u16; 1024];
+/// Writes `<start> 2026-12-31 235959<end>`.
+pub unsafe fn dated(to: *mut u16, start: PCWSTR, end: PCWSTR) {
     let mut t: SYSTEMTIME = zeroed();
     GetLocalTime(&mut t);
     wsprintfW(
-        path.as_mut_ptr(),
-        w!("Screenshot %04d-%02d-%02d %02d%02d%02d"),
+        to,
+        w!("%s %04d-%02d-%02d %02d%02d%02d%s"),
+        start,
         t.wYear as i32,
         t.wMonth as i32,
         t.wDay as i32,
         t.wHour as i32,
         t.wMinute as i32,
         t.wSecond as i32,
+        end,
     );
+}
+
+pub unsafe fn save(owner: HWND, d: &Dib) -> Saved {
+    let mut path = [0u16; 1024];
+    dated(path.as_mut_ptr(), w!("Screenshot"), w!(""));
     let mut o: OPENFILENAMEW = zeroed();
     o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     o.hwndOwner = owner;
@@ -151,7 +179,8 @@ pub unsafe fn save(owner: HWND, d: &Dib) -> Saved {
     Saved::Failed
 }
 
-static mut TOAST: HWND = null_mut();
+/// The bubble on screen, if any.
+pub static mut TOAST: HWND = null_mut();
 static mut TOAST_TEXT: [u16; 128] = [0; 128];
 
 /// Small click-through bubble for problems only; successful captures stay silent. It is excluded

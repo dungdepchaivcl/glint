@@ -25,18 +25,26 @@ const ITASK_SERVICE: GUID = GUID::from_u128(0x2faba4c7_4da9_4013_9697_20cc3fd40f
 const CREATE_OR_UPDATE: i32 = 6;
 const INTERACTIVE_TOKEN: i32 = 3;
 
-/// COM object seen as a pointer to its method table (indices from taskschd.h).
-type Obj = *mut *const [usize; 17];
+/// COM object seen as a pointer to its method table (indices from the C headers). No object used
+/// here is asked for a method beyond its own table.
+pub type Obj = *mut *const [usize; 48];
+/// Calls method number `$i`: `com!(object, index, (argument types), arguments...)`.
+#[macro_export]
+macro_rules! com {
+    ($o:expr, $i:expr, ($($t:ty),*) $(, $a:expr)*) => {
+        $crate::startup::method::<unsafe extern "system" fn($crate::startup::Obj $(, $t)*) -> i32>($o, $i)($o $(, $a)*)
+    };
+}
 /// An empty VARIANT.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Empty([u64; 3]);
 const NONE: Empty = Empty([0; 3]);
 
-unsafe fn method<F: Copy>(o: Obj, i: usize) -> F {
+pub unsafe fn method<F: Copy>(o: Obj, i: usize) -> F {
     transmute_copy(&(**o)[i])
 }
-unsafe fn release(o: Obj) {
+pub unsafe fn release(o: Obj) {
     method::<unsafe extern "system" fn(Obj) -> u32>(o, 2)(o);
 }
 

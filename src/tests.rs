@@ -403,3 +403,47 @@ fn task_definition_survives_ampersands() {
     assert_eq!(esc(r"D:\a&&b\glint.exe"), r"D:\a&amp;&amp;b\glint.exe");
     assert_eq!(esc("Dũng"), "Dũng");
 }
+
+#[test]
+fn video_regions_are_even_and_stay_on_screen() {
+    let lim = rect(-1920, 0, 1920, 1200);
+    let mut s = 77;
+    for _ in 0..20_000 {
+        let a = p(rnd(&mut s) % 3840 - 1920, rnd(&mut s) % 1200);
+        let b = p(rnd(&mut s) % 3840 - 1920, rnd(&mut s) % 1200);
+        let (r, f) = (span(a, b), crate::record::fit(&span(a, b), &lim));
+        assert!(within(&f, &lim) && wd(&f) % 2 == 0 && ht(&f) % 2 == 0, "{:?}", t(&f));
+        for (had, has) in [(wd(&r), wd(&f)), (ht(&r), ht(&f))] {
+            assert!(has >= 48 && (had < 48 || had - has <= 1), "{had} became {has}");
+        }
+    }
+}
+
+/// Against the textbook BT.709 formula, for widths with and without a remainder.
+#[test]
+fn nv12_matches_the_standard() {
+    for (w, h) in [(8, 2), (48, 48), (50, 6), (62, 4)] {
+        unsafe {
+            // Even blocks of one colour, so averaging them changes nothing.
+            let d = canvas(w, h, |x, y| noise(x / 2, y / 2));
+            let mut out = vec![0u8; (w * h * 3 / 2) as usize];
+            crate::record::nv12(d.bits, w as usize, h as usize, out.as_mut_ptr());
+            for y in 0..h {
+                for x in 0..w {
+                    let c = px(&d, x, y);
+                    let [r, g, b] = [c >> 16, c >> 8, c].map(|v| (v & 255) as f64 / 255.0);
+                    let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let uv = ((h + y / 2) * w + x / 2 * 2) as usize;
+                    for (at, want) in [
+                        ((y * w + x) as usize, 16.0 + 219.0 * l),
+                        (uv, 128.0 + 224.0 * (b - l) / 1.8556),
+                        (uv + 1, 128.0 + 224.0 * (r - l) / 1.5748),
+                    ] {
+                        let got = out[at] as f64;
+                        assert!((got - want).abs() <= 1.0, "{w}x{h} at {x},{y}: {got}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+}

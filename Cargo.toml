@@ -1,8 +1,8 @@
 [package]
 name = "glint"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
-description = "Tiny, instant screenshot tool for Windows"
+description = "Tiny, instant screenshot and screen recording tool for Windows"
 
 [dependencies.windows-sys]
 version = "0.61"
@@ -20,6 +20,7 @@ features = [
   "Win32_System_Environment",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_Performance",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

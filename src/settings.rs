@@ -17,13 +17,20 @@ use windows_sys::{
 };
 
 const REG_KEY: PCWSTR = w!("Software\\Glint");
-const VALUES: [PCWSTR; 4] = [w!("Region"), w!("Annotate"), w!("Screen"), w!("Window")];
+const VALUES: [PCWSTR; 5] =
+    [w!("Region"), w!("Annotate"), w!("Screen"), w!("Window"), w!("Record")];
 
 /// Shortcuts as `modifiers << 8 | virtual key`; 0 means off.
 /// Alt+PrtSc is left alone because Windows already uses it.
-pub static mut KEYS: [u32; 4] = {
+pub static mut KEYS: [u32; 5] = {
     let p = VK_SNAPSHOT as u32;
-    [p, p | MOD_SHIFT << 8, p | MOD_CONTROL << 8, p | (MOD_CONTROL | MOD_SHIFT) << 8]
+    [
+        p,
+        p | MOD_SHIFT << 8,
+        p | MOD_CONTROL << 8,
+        p | (MOD_CONTROL | MOD_SHIFT) << 8,
+        p | (MOD_CONTROL | MOD_ALT) << 8,
+    ]
 };
 /// Bit n is set when Windows refused shortcut n.
 static mut TAKEN: u32 = 0;
@@ -150,6 +157,8 @@ const ID_HINT: usize = 300;
 const ROWS: usize = ACTIONS.len() + 2;
 const AUTOSTART: usize = ACTIONS.len();
 const SNIPPING: usize = ACTIONS.len() + 1;
+/// Top of the text below the rows, at 100 %.
+const HINT_Y: i32 = 32 + ROWS as i32 * 42;
 
 pub unsafe fn open() {
     if !WND.is_null() {
@@ -168,7 +177,7 @@ pub unsafe fn open() {
     let nul = null_mut();
     // Create it at its final place, so Windows does not rescale it on the way there.
     let (m, dpi) = crate::cursor_monitor();
-    let mut r = rect(0, 0, 400 * dpi / 96, 358 * dpi / 96);
+    let mut r = rect(0, 0, 400 * dpi / 96, (HINT_Y + 74) * dpi / 96);
     AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
     let (w, h) = (wd(&r), ht(&r));
     let (x, y) = ((m.left + m.right - w) / 2, (m.top + m.bottom - h) / 2);
@@ -217,7 +226,7 @@ unsafe fn layout() {
         old = place(ID_LABEL + i, 24, y, 168, 32);
         place(ID_BUTTON + i, 196, y, 180, 32);
     }
-    place(ID_HINT, 24, 284, 352, 60);
+    place(ID_HINT, 24, HINT_Y, 352, 60);
     // All children shared the previous font.
     DeleteObject(old as _);
 }

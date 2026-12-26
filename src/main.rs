@@ -1,4 +1,4 @@
-//! Glint: a screenshot tool that sleeps until a hotkey is pressed.
+//! Glint: a screenshot and screen recording tool that sleeps until a hotkey is pressed.
 #![cfg_attr(not(test), no_std, no_main)]
 #![allow(static_mut_refs, non_upper_case_globals, clippy::missing_safety_doc)]
 extern crate alloc;
@@ -6,10 +6,11 @@ extern crate alloc;
 mod gfx;
 mod output;
 mod overlay;
+mod record;
 mod settings;
 mod startup;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::ptr::{null, null_mut};
 use gfx::Dib;
 use windows_sys::{
@@ -103,12 +104,14 @@ const CLASS: PCWSTR = w!("GlintMain");
 pub static mut MAIN: HWND = null_mut();
 static mut TASKBAR_CREATED: u32 = 0;
 
-pub const ACTIONS: [PCWSTR; 4] = [
+pub const ACTIONS: [PCWSTR; 5] = [
     w!("Copy a region"),
     w!("Annotate a region"),
     w!("Copy the screen"),
     w!("Copy the active window"),
+    w!("Record a region"),
 ];
+const RECORD: usize = 4;
 const MENU_SETTINGS: usize = 10;
 const MENU_EXIT: usize = 11;
 const MENU_AUTOSTART: usize = 12;
@@ -217,11 +220,14 @@ unsafe fn grab_and_copy(r: &RECT) {
 }
 
 unsafe fn act(id: usize) {
+    if id == RECORD && record::is_on() {
+        return record::stop();
+    }
     if overlay::is_open() {
         return;
     }
     match id {
-        0 | 1 => overlay::open(id == 1),
+        0 | 1 | RECORD => overlay::open(id == 1, id == RECORD),
         2 => grab_and_copy(&cursor_monitor().0),
         3 => {
             if let Some(r) = window_rect(user_window()) {
@@ -274,6 +280,7 @@ unsafe fn menu() {
     for (i, &name) in ACTIONS.iter().enumerate() {
         let mut b = [0u16; 128];
         let key = settings::key_name(settings::KEYS[i]);
+        let name = if i == RECORD && record::is_on() { w!("Stop recording") } else { name };
         wsprintfW(b.as_mut_ptr(), w!("%s\t%s"), name, key.as_ptr());
         AppendMenuW(m, MF_STRING, i + 1, b.as_ptr());
     }
@@ -317,11 +324,13 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             }
         }
         WM_TRAY => match lp as u32 {
+            WM_LBUTTONUP if record::is_on() => record::stop(),
             WM_LBUTTONUP => after_fade(0),
             WM_RBUTTONUP => menu(),
             _ => {}
         },
         WM_DESTROY => {
+            record::stop();
             tray(NIM_DELETE);
             PostQuitMessage(0);
         }
@@ -339,6 +348,9 @@ unsafe fn run() {
     let line = GetCommandLineW();
     let line = core::slice::from_raw_parts(line, lstrlenW(line) as usize);
     let background = line.ends_with(&wide(startup::BACKGROUND));
+    if let Some((_, region)) = String::from_utf16_lossy(line).split_once(" /record ") {
+        return record::run(region);
+    }
 
     // One instance per session. Launching it again by hand simply starts a capture.
     let mutex = CreateMutexW(null(), 0, w!("GlintRunning"));

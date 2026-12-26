@@ -71,10 +71,14 @@ impl Dib {
     /// Copies a rectangle of the live desktop.
     pub unsafe fn grab(r: &RECT) -> Option<Dib> {
         let d = Dib::new(wd(r), ht(r))?;
+        d.copy_screen(r).then_some(d)
+    }
+    /// Fills the bitmap with the screen contents at the top-left of `r`.
+    pub unsafe fn copy_screen(&self, r: &RECT) -> bool {
         let screen = GetDC(null_mut());
-        let ok = BitBlt(d.dc, 0, 0, d.w, d.h, screen, r.left, r.top, SRCCOPY);
+        let ok = BitBlt(self.dc, 0, 0, self.w, self.h, screen, r.left, r.top, SRCCOPY);
         ReleaseDC(null_mut(), screen);
-        (ok != 0).then_some(d)
+        ok != 0
     }
 
     pub fn bounds(&self) -> RECT {
