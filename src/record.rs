@@ -1,4 +1,4 @@
-//! Records a region to an MP4 in the Videos folder.
+//! Records a region, and what the PC plays, to an MP4 in the Videos folder.
 //!
 //! This runs in a process of its own, `glint.exe /record left top right bottom`, which ends with the
 //! recording. Video drivers leave tens of megabytes behind, and if one crashes Glint keeps running.
@@ -9,13 +9,14 @@ use crate::{
 use core::{
     arch::x86_64::*,
     ffi::c_void,
-    ptr::{copy_nonoverlapping, null, null_mut},
+    ptr::{copy_nonoverlapping, null, null_mut, write_bytes},
 };
 use windows_sys::{
     core::{GUID, HRESULT, PCWSTR},
     w,
     Win32::{
         Foundation::*,
+        Globalization::lstrcmpW,
         Graphics::{Dwm::*, Gdi::*},
         Storage::FileSystem::{DeleteFileW, GetDiskFreeSpaceExW},
         System::{
@@ -222,6 +223,8 @@ const CUT_SHORT: u32 = 2;
 /// Media Foundation counts in 100 ns.
 const SECOND: i64 = 10_000_000;
 const FPS: i64 = 30;
+/// Sound is 16-bit stereo, so one frame has 4 bytes.
+const HZ: i64 = 48_000;
 
 const fn guid(v: u128) -> GUID {
     GUID::from_u128(v)
@@ -247,6 +250,14 @@ const QUALITY: GUID = guid(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
 const VIDEO: GUID = format(0x73646976);
 const H264: GUID = format(0x34363248);
 const NV12: GUID = format(0x3231564E);
+const AUDIO: GUID = format(0x73647561);
+const AAC: GUID = format(0x1610);
+const PCM: GUID = format(1);
+const CHANNELS: GUID = guid(0x37e48bf5_645e_4c5b_89de_ada9e29b696a);
+const SAMPLE_RATE: GUID = guid(0x5faeeae7_0290_4c31_9e8a_c534f68d9dba);
+const BYTES_PER_SECOND: GUID = guid(0x1aab75c8_cfef_451c_ab95_ac034b8e1731);
+const BLOCK: GUID = guid(0x322de230_9eeb_43bd_ab7a_ff412251541d);
+const BITS: GUID = guid(0xf2deb57f_40fa_4764_aa33_ed4f2d1ff669);
 
 #[link(name = "mfplat")]
 extern "system" {
@@ -303,6 +314,7 @@ unsafe fn record() -> Option<bool> {
     }
     ok(MFStartup(0x20070, 1))?;
     let mut eye = Eye::new()?;
+    let mut ear = Ear { tap: Tap::follow(None), done: 0, check: SECOND };
     let sink = open_sink(true).or_else(|| open_sink(false))?;
     let tick = CreateWaitableTimerExW(
         null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
@@ -314,9 +326,12 @@ unsafe fn record() -> Option<bool> {
     while good && !stop {
         stop = WaitForMultipleObjects(2, [STOP, tick].as_ptr(), 0, INFINITE) == WAIT_OBJECT_0;
         let t = now() - zero;
+        good = ear.pass_on(sink, zero, t, stop).is_some();
         // A still screen needs few pictures; the one at the end fixes the length of the video.
-        if eye.look(stop || t - last >= SECOND / 2) {
-            good = write(sink, &eye.pic, t).is_some() && has_room();
+        if good && eye.look(stop || t - last >= SECOND / 2) {
+            let (w, h) = (eye.pic.w as usize, eye.pic.h as usize);
+            let fill = |p| nv12(eye.pic.bits, w, h, p);
+            good = write(sink, 0, t, SECOND / FPS, w * h * 3 / 2, fill).is_some() && has_room();
             last = t;
         }
     }
@@ -341,28 +356,42 @@ unsafe fn set_pair(o: Obj, key: &GUID, a: u32, b: u32) {
     com!(o, 22, (*const GUID, u64), key, (a as u64) << 32 | b as u64);
 }
 
-unsafe fn media_type(sub: &GUID) -> Option<Obj> {
+unsafe fn media_type(kind: &GUID, sub: &GUID, values: &[(&GUID, u32)]) -> Option<Obj> {
     let mut t = null_mut();
     ok(MFCreateMediaType(&mut t))?;
-    for (key, v) in [(&MAJOR_TYPE, &VIDEO), (&SUBTYPE, sub)] {
+    for (key, v) in [(&MAJOR_TYPE, kind), (&SUBTYPE, sub)] {
         com!(t, 24, (*const GUID, *const GUID), key, v);
     }
-    set_pair(t, &FRAME_SIZE, wd(&AREA) as u32, ht(&AREA) as u32);
-    set_pair(t, &FRAME_RATE, FPS as u32, 1);
-    set_pair(t, &PIXEL_ASPECT, 1, 1);
-    // Progressive; BT.709 with 16 to 235, as `nv12` writes it and every player expects it.
-    for (key, v) in [(&INTERLACE_MODE, 2), (&YUV_MATRIX, 1), (&PRIMARIES, 2), (&TRANSFER, 5), (&RANGE, 2)] {
+    for &(key, v) in values {
         set(t, key, v);
     }
     Some(t)
 }
 
-/// An MP4 writer that is ready for pictures, encoding on the graphics card or in software.
+unsafe fn picture_type(sub: &GUID) -> Option<Obj> {
+    // Progressive; BT.709 with 16 to 235, as `nv12` writes it and every player expects it.
+    let look = [(&INTERLACE_MODE, 2), (&YUV_MATRIX, 1), (&PRIMARIES, 2), (&TRANSFER, 5), (&RANGE, 2)];
+    let t = media_type(&VIDEO, sub, &look)?;
+    set_pair(t, &FRAME_SIZE, wd(&AREA) as u32, ht(&AREA) as u32);
+    set_pair(t, &FRAME_RATE, FPS as u32, 1);
+    set_pair(t, &PIXEL_ASPECT, 1, 1);
+    Some(t)
+}
+
+unsafe fn sound_type(sub: &GUID, bytes: u32) -> Option<Obj> {
+    let hz = HZ as u32;
+    let form = [(&BITS, 16), (&CHANNELS, 2), (&BLOCK, 4), (&SAMPLE_RATE, hz), (&BYTES_PER_SECOND, bytes)];
+    media_type(&AUDIO, sub, &form)
+}
+
+/// An MP4 writer with pictures as stream 0 and sound as stream 1, encoding on the graphics card or in software.
 unsafe fn open_sink(gpu: bool) -> Option<Obj> {
     let (mut opts, mut how, mut sink) = (null_mut(), null_mut(), null_mut());
     ok(MFCreateAttributes(&mut opts, 1))?;
     set(opts, &USE_GPU, gpu as u32);
-    let (to, from) = (media_type(&H264)?, media_type(&NV12)?);
+    let (to, from) = (picture_type(&H264)?, picture_type(&NV12)?);
+    // 160 kbit/s.
+    let (to_sound, from_sound) = (sound_type(&AAC, 20_000)?, sound_type(&PCM, HZ as u32 * 4)?);
     set(to, &H264_PROFILE, 100);
     // Required, but only a hint: constant quality keeps text sharp and a still screen tiny.
     set(to, &AVG_BITRATE, (wd(&AREA) * ht(&AREA) * 4).max(1_000_000) as u32);
@@ -370,9 +399,11 @@ unsafe fn open_sink(gpu: bool) -> Option<Obj> {
     set(how, &RATE_CONTROL, 3);
     set(how, &QUALITY, 85);
     ok(MFCreateSinkWriterFromURL(PATH.as_ptr(), null_mut(), opts, &mut sink))?;
-    let mut stream = 0;
-    if com!(sink, 3, (Obj, *mut u32), to, &mut stream) < 0
-        || com!(sink, 4, (u32, Obj, Obj), stream, from, how) < 0
+    let mut n = 0;
+    if com!(sink, 3, (Obj, *mut u32), to, &mut n) < 0
+        || com!(sink, 3, (Obj, *mut u32), to_sound, &mut n) < 0
+        || com!(sink, 4, (u32, Obj, Obj), 0, from, how) < 0
+        || com!(sink, 4, (u32, Obj, Obj), 1, from_sound, null_mut()) < 0
         || com!(sink, 5, ()) < 0
     {
         release(sink);
@@ -381,20 +412,21 @@ unsafe fn open_sink(gpu: bool) -> Option<Obj> {
     Some(sink)
 }
 
-unsafe fn write(sink: Obj, d: &Dib, t: i64) -> Option<()> {
-    let (w, h) = (d.w as usize, d.h as usize);
-    let size = (w * h * 3 / 2) as u32;
+/// Adds `size` bytes, written by `fill`, that are shown or heard from `at` on.
+unsafe fn write(
+    sink: Obj, stream: u32, at: i64, long: i64, size: usize, fill: impl FnOnce(*mut u8),
+) -> Option<()> {
     let (mut buf, mut sample, mut p) = (null_mut(), null_mut(), null_mut());
-    ok(MFCreateMemoryBuffer(size, &mut buf))?;
+    ok(MFCreateMemoryBuffer(size as u32, &mut buf))?;
     ok(com!(buf, 3, (*mut *mut u8, *mut u32, *mut u32), &mut p, null_mut(), null_mut()))?;
-    nv12(d.bits, w, h, p);
+    fill(p);
     com!(buf, 4, ());
-    com!(buf, 6, (u32), size);
+    com!(buf, 6, (u32), size as u32);
     ok(MFCreateSample(&mut sample))?;
     com!(sample, 42, (Obj), buf);
-    com!(sample, 36, (i64), t);
-    com!(sample, 38, (i64), SECOND / FPS);
-    let r = com!(sink, 6, (u32, Obj), 0, sample);
+    com!(sample, 36, (i64), at);
+    com!(sample, 38, (i64), long);
+    let r = com!(sink, 6, (u32, Obj), stream, sample);
     release(buf);
     release(sample);
     ok(r)
@@ -434,6 +466,130 @@ pub unsafe fn nv12(src: *const u32, w: usize, h: usize, dst: *mut u8) {
                 let uv = _mm_or_si128(u, _mm_slli_epi32::<16>(v));
                 _mm_storel_epi64(dst.add((h + y / 2) * w + x) as _, _mm_packus_epi16(uv, uv));
             }
+        }
+    }
+}
+
+/// Writes what the PC plays, and silence for the rest: Windows delivers nothing while all is quiet.
+struct Ear {
+    tap: Option<Tap>,
+    /// Frames written so far, which also is the time of the next one.
+    done: i64,
+    /// When to look for the default device again.
+    check: i64,
+}
+
+/// Silent frames to insert before a packet of `n` that belongs at `start` when `done` are written,
+/// and how many of its own to leave out. Small differences are jitter: correcting them would click.
+pub fn place(done: i64, start: i64, n: i64) -> (i64, i64) {
+    const JITTER: i64 = HZ / 25;
+    match start - done {
+        d if d > JITTER => (d, 0),
+        d if d < -JITTER => (0, n.min(-d)),
+        _ => (0, 0),
+    }
+}
+
+impl Ear {
+    /// Brings the sound up to `t`, counted from `zero`.
+    unsafe fn pass_on(&mut self, sink: Obj, zero: i64, t: i64, stop: bool) -> Option<()> {
+        while let Some(capture) = self.tap.as_ref().map(|t| t.capture) {
+            let (mut data, mut n, mut flags, mut at) = (null_mut(), 0, 0, 0);
+            let r = com!(
+                capture, 3, (*mut *mut u8, *mut u32, *mut u32, *mut u64, *mut i64),
+                &mut data, &mut n, &mut flags, null_mut(), &mut at
+            );
+            if r < 0 {
+                // The device is gone; see at once what took its place.
+                self.tap = None;
+                self.check = t;
+            }
+            if r != 0 {
+                break;
+            }
+            // Bit 1: silence. Bit 2: the time is not known.
+            let start = if flags & 4 != 0 { self.done } else { (at - zero) * HZ / SECOND };
+            let (gap, skip) = place(self.done, start, n as i64);
+            let from = if flags & 2 != 0 { null() } else { data.add(skip as usize * 4) as *const u8 };
+            self.put(sink, null(), gap)?;
+            self.put(sink, from, n as i64 - skip)?;
+            com!(capture, 4, (u32), n);
+        }
+        // Packets arrive within a few milliseconds; after a fifth of a second there are none.
+        let end = t * HZ / SECOND - if stop { 0 } else { HZ / 5 };
+        self.put(sink, null(), end - self.done)?;
+        if t >= self.check {
+            self.check = t + SECOND;
+            self.tap = Tap::follow(self.tap.take());
+        }
+        Some(())
+    }
+
+    /// `n` frames, silent ones if `from` is null.
+    unsafe fn put(&mut self, sink: Obj, from: *const u8, n: i64) -> Option<()> {
+        if n > 0 {
+            let (time, size) = (|frames: i64| frames * SECOND / HZ, n as usize * 4);
+            write(sink, 1, time(self.done), time(n), size, |p| {
+                if from.is_null() { write_bytes(p, 0, size) } else { copy_nonoverlapping(from, p, size) }
+            })?;
+            self.done += n;
+        }
+        Some(())
+    }
+}
+
+/// A copy of everything that goes to one pair of speakers or headphones.
+struct Tap {
+    client: Obj,
+    capture: Obj,
+    id: *mut u16,
+}
+
+impl Tap {
+    /// Listens to the default device. Keeps `old` if that still is the one.
+    unsafe fn follow(old: Option<Tap>) -> Option<Tap> {
+        const ALL_DEVICES: GUID = guid(0xbcde0395_e52f_467c_8e3d_c4579291692e);
+        const ENUMERATOR: GUID = guid(0xa95664d2_9614_4f35_a746_de8db63617e6);
+        const CLIENT: GUID = guid(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
+        const CAPTURE: GUID = guid(0xc8adbd64_e71e_48a0_a4de_185c395cd317);
+        let (mut all, mut device): (Obj, Obj) = (null_mut(), null_mut());
+        let mut t = Tap { client: null_mut(), capture: null_mut(), id: null_mut() };
+        let p = &mut all as *mut Obj as _;
+        ok(CoCreateInstance(&ALL_DEVICES, null_mut(), CLSCTX_ALL, &ENUMERATOR, p))?;
+        let r = com!(all, 4, (i32, i32, *mut Obj), 0, 0, &mut device);
+        release(all);
+        ok(r)?;
+        com!(device, 5, (*mut *mut u16), &mut t.id);
+        if let Some(old) = old.filter(|o| lstrcmpW(o.id, t.id) == 0) {
+            release(device);
+            return Some(old);
+        }
+        let r = com!(
+            device, 3, (*const GUID, u32, *const u8, *mut Obj), &CLIENT, CLSCTX_ALL, null(), &mut t.client
+        );
+        release(device);
+        ok(r)?;
+        // WAVEFORMATEX. Loopback; Windows converts from whatever the device uses.
+        let form = [1u16, 2, HZ as u16, 0, (HZ * 4) as u16, (HZ * 4 >> 16) as u16, 4, 16, 0];
+        ok(com!(
+            t.client, 3, (i32, u32, i64, i64, *const [u16; 9], *const GUID),
+            0, 0x8802_0000, SECOND, 0, &form, null()
+        ))?;
+        ok(com!(t.client, 14, (*const GUID, *mut Obj), &CAPTURE, &mut t.capture))?;
+        ok(com!(t.client, 10, ()))?; // Start
+        Some(t)
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        unsafe {
+            for o in [self.capture, self.client] {
+                if !o.is_null() {
+                    release(o);
+                }
+            }
+            CoTaskMemFree(self.id as _);
         }
     }
 }

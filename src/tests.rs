@@ -447,3 +447,13 @@ fn nv12_matches_the_standard() {
         }
     }
 }
+
+#[test]
+fn sound_stays_in_place_and_jitter_is_ignored() {
+    let place = crate::record::place;
+    assert_eq!(place(48_000, 48_000 + 480, 480), (0, 0)); // 10 ms late
+    assert_eq!(place(48_000, 48_000 - 480, 480), (0, 0)); // 10 ms early
+    assert_eq!(place(48_000, 96_000, 480), (48_000, 0)); // after a second of quiet
+    assert_eq!(place(0, -9_600, 480), (0, 480)); // from before the recording
+    assert_eq!(place(48_000, 45_000, 9_600), (0, 3_000)); // the rest continues where we are
+}

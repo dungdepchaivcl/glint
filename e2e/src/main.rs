@@ -22,6 +22,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
+        Media::Audio::*,
         System::{
             DataExchange::*, JobObjects::*, LibraryLoader::GetModuleHandleW, Memory::*,
             ProcessStatus::*, Registry::*, Threading::*,
@@ -448,19 +449,29 @@ struct Video {
     /// Brightness of every pixel in the first and the last picture. Only for sizes divisible by 16.
     first: Vec<u8>,
     last: Vec<u8>,
+    /// When the picture turned black.
+    dark: Option<f64>,
+    /// Level of the test tone in steps of 5 ms, 1.0 being as loud as it was played.
+    tone: Vec<f64>,
 }
 
-/// Decodes a file with the decoder that comes with Windows.
-unsafe fn decode(path: &std::path::Path) -> R<Video> {
-    type Obj = *mut *const [usize; 48];
-    const fn id(v: u128) -> GUID {
-        GUID::from_u128(v)
-    }
-    const SUBTYPE: GUID = id(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
-    const MAJOR: GUID = id(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
-    const FRAME_SIZE: GUID = id(0x1652c33d_d6b2_4012_b834_72030849a37d);
-    const VIDEO: GUID = id(0x73646976_0000_0010_8000_00aa00389b71);
-    const NV12: GUID = id(0x3231564e_0000_0010_8000_00aa00389b71);
+const TONE: f64 = 700.0; // of 32767, hardly audible
+const TONE_SECS: f64 = 0.5;
+
+type Obj = *mut *const [usize; 48];
+macro_rules! com {
+    ($o:expr, $i:expr, ($($t:ty),*) $(, $a:expr)*) => {{
+        let f: unsafe extern "system" fn(Obj $(, $t)*) -> i32 = std::mem::transmute((**$o)[$i]);
+        f($o $(, $a)*)
+    }};
+}
+
+/// Decodes one stream with the decoders that come with Windows: `f` gets time and bytes. Returns the
+/// frame size of a video.
+unsafe fn read(path: &std::path::Path, stream: u32, kind: u128, sub: u128, mut f: impl FnMut(f64, &[u8])) -> R<(usize, usize)> {
+    const SUBTYPE: GUID = GUID::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35e5);
+    const MAJOR: GUID = GUID::from_u128(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
+    const FRAME_SIZE: GUID = GUID::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
     #[link(name = "mfplat")]
     extern "system" {
         fn MFStartup(version: u32, flags: u32) -> i32;
@@ -470,47 +481,103 @@ unsafe fn decode(path: &std::path::Path) -> R<Video> {
     extern "system" {
         fn MFCreateSourceReaderFromURL(url: PCWSTR, opts: Obj, out: *mut Obj) -> i32;
     }
-    macro_rules! com {
-        ($o:expr, $i:expr, ($($t:ty),*) $(, $a:expr)*) => {{
-            let f: unsafe extern "system" fn(Obj $(, $t)*) -> i32 = std::mem::transmute((**$o)[$i]);
-            f($o $(, $a)*)
-        }};
-    }
     let ok = |r: i32, what: &str| if r < 0 { Err(format!("video: {what} failed with {r:#x}")) } else { Ok(()) };
+    let format = |v: u128| GUID::from_u128(v << 96 | 0x0010_8000_00aa00389b71);
     let url: Vec<u16> = path.to_str().unwrap().encode_utf16().chain([0]).collect();
-    let (mut reader, mut kind, mut native) = (null_mut(), null_mut(), null_mut());
+    let (mut reader, mut want, mut native) = (null_mut(), null_mut(), null_mut());
     ok(MFStartup(0x20070, 1), "MFStartup")?;
     ok(MFCreateSourceReaderFromURL(url.as_ptr(), null_mut(), &mut reader), "opening")?;
-    ok(com!(reader, 5, (u32, u32, *mut Obj), 0, 0, &mut native), "GetNativeMediaType")?;
+    com!(reader, 4, (u32, i32), 0xFFFF_FFFE, 0); // no stream but this one
+    ok(com!(reader, 4, (u32, i32), stream, 1), "choosing the stream")?;
+    ok(com!(reader, 5, (u32, u32, *mut Obj), stream, 0, &mut native), "GetNativeMediaType")?;
     let mut size = 0u64;
-    ok(com!(native, 8, (*const GUID, *mut u64), &FRAME_SIZE, &mut size), "frame size")?;
-    let (w, h) = ((size >> 32) as usize, size as u32 as usize);
-    ok(MFCreateMediaType(&mut kind), "MFCreateMediaType")?;
-    com!(kind, 24, (*const GUID, *const GUID), &MAJOR, &VIDEO);
-    com!(kind, 24, (*const GUID, *const GUID), &SUBTYPE, &NV12);
-    ok(com!(reader, 7, (u32, *mut u32, Obj), 0, null_mut(), kind), "choosing NV12")?;
-    let mut v = Video { w: w as i32, h: h as i32, secs: 0.0, pictures: 0, first: vec![], last: vec![] };
+    com!(native, 8, (*const GUID, *mut u64), &FRAME_SIZE, &mut size);
+    ok(MFCreateMediaType(&mut want), "MFCreateMediaType")?;
+    com!(want, 24, (*const GUID, *const GUID), &MAJOR, &format(kind));
+    com!(want, 24, (*const GUID, *const GUID), &SUBTYPE, &format(sub));
+    ok(com!(reader, 7, (u32, *mut u32, Obj), stream, null_mut(), want), "choosing the format")?;
     loop {
         let (mut flags, mut at, mut sample): (u32, i64, Obj) = (0, 0, null_mut());
-        let r = com!(reader, 9, (u32, u32, *mut u32, *mut u32, *mut i64, *mut Obj), 0, 0, null_mut(), &mut flags, &mut at, &mut sample);
+        let r = com!(reader, 9, (u32, u32, *mut u32, *mut u32, *mut i64, *mut Obj), stream, 0, null_mut(), &mut flags, &mut at, &mut sample);
         ok(r, "ReadSample")?;
         if !sample.is_null() {
             let (mut buf, mut p, mut len): (Obj, *mut u8, u32) = (null_mut(), null_mut(), 0);
             ok(com!(sample, 41, (*mut Obj), &mut buf), "ConvertToContiguousBuffer")?;
             ok(com!(buf, 3, (*mut *mut u8, *mut u32, *mut u32), &mut p, null_mut(), &mut len), "Lock")?;
-            v.last = std::slice::from_raw_parts(p, (w * h).min(len as usize)).to_vec();
+            f(at as f64 / 1e7, std::slice::from_raw_parts(p, len as usize));
             com!(buf, 4, ());
             com!(buf, 2, ());
             com!(sample, 2, ());
-            if v.pictures == 0 {
-                v.first = v.last.clone();
-            }
-            v.pictures += 1;
-            v.secs = at as f64 / 1e7;
         }
         if flags & 2 != 0 {
             com!(reader, 2, ());
-            return Ok(v);
+            return Ok(((size >> 32) as usize, size as u32 as usize));
+        }
+    }
+}
+
+unsafe fn decode(path: &std::path::Path) -> R<Video> {
+    let mut v = Video { w: 0, h: 0, secs: 0.0, pictures: 0, first: vec![], last: vec![], dark: None, tone: vec![] };
+    let (w, h) = read(path, 0xFFFF_FFFC, 0x73646976, 0x3231564e, |at, nv12| {
+        let luma = &nv12[..nv12.len() * 2 / 3];
+        let mean = luma.iter().map(|&y| y as u64).sum::<u64>() / luma.len() as u64;
+        if mean < 20 && v.dark.is_none() {
+            v.dark = Some(at);
+        }
+        v.last = luma.to_vec();
+        if v.pictures == 0 {
+            v.first = v.last.clone();
+        }
+        v.pictures += 1;
+        v.secs = at;
+    })?;
+    (v.w, v.h) = (w as i32, h as i32);
+    // Left channel, placed by time stamp, so a gap in the stream shows up as silence.
+    let mut left = Vec::new();
+    read(path, 0xFFFF_FFFD, 0x73647561, 1, |at, pcm| {
+        left.resize(((at * 48e3).round() as usize).max(left.len()), 0.0);
+        left.extend(pcm.chunks_exact(4).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64));
+    })?;
+    v.tone = left.chunks_exact(240).map(|c| {
+        // At a quarter of the sampling rate the reference waves are just 1, 0, -1, 0.
+        let part = |k: usize| c.iter().skip(k).step_by(4).sum::<f64>() - c.iter().skip(k + 2).step_by(4).sum::<f64>();
+        part(0).hypot(part(1)) * 2.0 / 240.0 / TONE
+    }).collect();
+    Ok(v)
+}
+
+/// Keeps the default speakers open, so the tone starts without delay.
+struct Speaker {
+    out: HWAVEOUT,
+    head: Box<WAVEHDR>,
+    _pcm: Vec<i16>,
+}
+impl Speaker {
+    fn open() -> Option<Speaker> {
+        unsafe {
+            // Stereo: Windows plays mono 3 dB quieter on two speakers.
+            let mut pcm: Vec<i16> = (0..(96e3 * TONE_SECS) as usize).map(|i| [0.0, TONE, 0.0, -TONE][i / 2 % 4] as i16).collect();
+            let form = WAVEFORMATEX { wFormatTag: 1, nChannels: 2, nSamplesPerSec: 48000, nAvgBytesPerSec: 192000, nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0 };
+            let (mut out, mut head) = (null_mut(), Box::new(std::mem::zeroed::<WAVEHDR>()));
+            if waveOutOpen(&mut out, WAVE_MAPPER, &form, 0, 0, 0) != 0 {
+                return None;
+            }
+            head.lpData = pcm.as_mut_ptr() as _;
+            head.dwBufferLength = pcm.len() as u32 * 2;
+            waveOutPrepareHeader(out, &mut *head, size_of::<WAVEHDR>() as u32);
+            Some(Speaker { out, head, _pcm: pcm })
+        }
+    }
+    fn play(&mut self) {
+        unsafe { waveOutWrite(self.out, &mut *self.head, size_of::<WAVEHDR>() as u32) };
+    }
+}
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        unsafe {
+            waveOutReset(self.out);
+            waveOutUnprepareHeader(self.out, &mut *self.head, size_of::<WAVEHDR>() as u32);
+            waveOutClose(self.out);
         }
     }
 }
@@ -1270,6 +1337,38 @@ fn run(c: &mut Ctx) {
             v.secs, v.pictures
         );
         if first > 5.0 || last > 5.0 || !(1.0..2.2).contains(&v.secs) || took > 500 {
+            return Err(note);
+        }
+        Ok(note)
+    });
+    c.check("11 sound: a tone lands where the picture changes", |c| {
+        let Some(speaker) = Speaker::open() else { return Ok("no speakers, not tested".into()) };
+        let speaker = std::cell::RefCell::new(speaker);
+        let begin = |c: &Ctx| {
+            c.action(4)?;
+            c.drag(o, (o.0 + 639, o.1 + 479))
+        };
+        // Long quiet before and after, which Windows does not report at all.
+        let (v, _) = c.film(2000, begin, |c, _| {
+            DARK.store(true, SeqCst);
+            speaker.borrow_mut().play();
+            unsafe { RedrawWindow(c.pattern, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW) };
+            sleep(ms(1300));
+            c.action(4)
+        })?;
+        let on: Vec<usize> = (0..v.tone.len()).filter(|&i| v.tone[i] > 0.4).collect();
+        let (Some(&a), Some(&b), Some(dark)) = (on.first(), on.last(), v.dark) else {
+            return Err(format!("{} loud parts, dark at {:?}", on.len(), v.dark));
+        };
+        let (from, to, end) = (a as f64 * 0.005, (b + 1) as f64 * 0.005, v.tone.len() as f64 * 0.005);
+        let off = (from - dark) * 1e3;
+        let level = v.tone[(a + b) / 2];
+        let note = format!(
+            "tone {off:.0} ms after the picture, {:.0} ms long, {level:.2} of its level, sound {end:.2} s, pictures {:.2} s",
+            (to - from) * 1e3, v.secs
+        );
+        let whole = on.len() >= (b - a + 1) * 9 / 10;
+        if off.abs() > 100.0 || (to - from - TONE_SECS).abs() > 0.06 || !whole || (level - 1.0).abs() > 0.3 || (end - v.secs).abs() > 0.15 {
             return Err(note);
         }
         Ok(note)

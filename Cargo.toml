@@ -1,6 +1,6 @@
 [package]
 name = "glint"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Tiny, instant screenshot and screen recording tool for Windows"
 
